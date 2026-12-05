@@ -18,6 +18,11 @@ loadLocalEnv();
 
 const root = __dirname;
 const port = Number(process.env.PORT || 3000);
+const aiProvider = (process.env.AI_PROVIDER || "gemini").trim().toLowerCase();
+const geminiKey = (process.env.GEMINI_API_KEY || "").trim();
+const ollamaModel = (process.env.OLLAMA_MODEL || "gemma4:e2b").trim();
+const localOllama = aiProvider === "ollama" && !process.env.VERCEL;
+const aiConfigured = localOllama || (aiProvider === "gemini" && Boolean(geminiKey));
 const supabaseUrl = process.env.SUPABASE_URL || "https://hlbzdmzqqdukdvfywxjr.supabase.co";
 const publishableKey = process.env.SUPABASE_PUBLISHABLE_KEY;
 const secretKey = process.env.SUPABASE_SECRET_KEY;
@@ -151,9 +156,71 @@ async function callGemini(model, prompt, key, timeoutMs) {
   return { hint };
 }
 
+async function requestGeminiHint(prompt) {
+  // 1순위 모델이 혼잡(503)하면 잠깐 재시도한 뒤, 다른 Flash 모델로 자동 전환합니다.
+  const key = geminiKey;
+  const models = [...new Set([process.env.GEMINI_MODEL || "gemini-3.8-flash", ...(process.env.GEMINI_FALLBACK_MODELS || "gemini-3.6-flash,gemini-2.5-flash").split(",")].map(name => name.trim()).filter(Boolean))];
+  const deadline = Date.now() + 55000;
+  let hint = "";
+  let lastFailure = { kind: "busy" };
+  tryModels: for (const [index, model] of models.entries()) {
+    for (let attempt = 0; attempt < (index === 0 ? 2 : 1); attempt++) {
+      const remaining = deadline - Date.now();
+      if (remaining < 4000) break tryModels;
+      if (attempt > 0) await new Promise(resolve => setTimeout(resolve, 1500));
+      const outcome = await callGemini(model, prompt, key, Math.min(25000, remaining));
+      if (outcome.hint) { hint = outcome.hint; break tryModels; }
+      lastFailure = outcome;
+      if (outcome.kind === "key") throw Object.assign(new Error("Gemini API 키가 올바르지 않거나 권한이 없습니다. (교사: GEMINI_API_KEY 확인)"), { status: 502 });
+      if (outcome.kind !== "busy") break;
+    }
+  }
+  if (!hint) {
+    const failures = {
+      busy: ["지금 AI 사용자가 많아 응답이 늦어요. 1~2분 뒤 '다시 시도'를 눌러 주세요.", 503],
+      quota: ["AI 무료 사용 한도에 도달했습니다. 잠시 후 다시 시도해 주세요.", 429],
+      notfound: ["Gemini 모델을 찾을 수 없습니다. (교사: GEMINI_MODEL 확인)", 502],
+      empty: ["AI 힌트를 만들지 못했습니다. 다시 시도해 주세요.", 502]
+    };
+    const [message, status] = failures[lastFailure.kind] || ["AI 튜터에 연결하지 못했습니다. 잠시 후 다시 시도해 주세요.", 502];
+    throw Object.assign(new Error(message), { status });
+  }
+  return hint;
+}
+
+async function requestOllamaHint(prompt) {
+  try {
+    const response = await fetch("http://127.0.0.1:11434/api/chat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: ollamaModel,
+        messages: [{ role: "user", content: prompt }],
+        stream: false,
+        think: false,
+        options: { num_predict: 700 }
+      }),
+      signal: AbortSignal.timeout(50000)
+    });
+    if (response.status === 404) {
+      throw Object.assign(new Error("Ollama에서 설정한 모델을 찾을 수 없습니다. 교사에게 알려 주세요."), { status: 503 });
+    }
+    if (!response.ok) throw new Error("Ollama request failed");
+    const result = await response.json();
+    const hint = result.message?.content?.trim();
+    if (hint) return hint;
+  } catch (error) {
+    if (error.status === 503) throw error;
+    if (error.name === "TimeoutError") {
+      throw Object.assign(new Error("로컬 AI 응답이 늦어요. 잠시 후 다시 시도해 주세요."), { status: 504 });
+    }
+    throw Object.assign(new Error("로컬 AI 튜터에 연결하지 못했습니다. 교사에게 알려 주세요."), { status: 503 });
+  }
+  throw Object.assign(new Error("로컬 AI 힌트를 만들지 못했습니다. 다시 시도해 주세요."), { status: 502 });
+}
+
 async function createHint(input, request) {
-  const key = (process.env.GEMINI_API_KEY || "").trim();
-  if (!key) throw Object.assign(new Error("AI 연결 설정이 아직 완료되지 않았습니다."), { status: 503 });
+  if (!aiConfigured) throw Object.assign(new Error("AI 연결 설정이 아직 완료되지 않았습니다."), { status: 503 });
   if (typeof input.code !== "string" || input.code.length > 20000) throw Object.assign(new Error("코드가 너무 길거나 비어 있습니다."), { status: 400 });
   const identity = await verifyUser(request, ["student"]);
   if (!allowRate(request, "hint", 20, 60000, identity.user.id)) throw Object.assign(new Error("잠시 쉬었다가 다시 요청해 주세요."), { status: 429 });
@@ -178,33 +245,7 @@ async function createHint(input, request) {
     "학생 코드:\n" + input.code
   ].join("\n\n");
 
-  // 1순위 모델이 혼잡(503)하면 잠깐 재시도한 뒤, 다른 Flash 모델로 자동 전환합니다.
-  const models = [...new Set([process.env.GEMINI_MODEL || "gemini-3.8-flash", ...(process.env.GEMINI_FALLBACK_MODELS || "gemini-3.6-flash,gemini-2.5-flash").split(",")].map(name => name.trim()).filter(Boolean))];
-  const deadline = Date.now() + 55000;
-  let hint = "";
-  let lastFailure = { kind: "busy" };
-  tryModels: for (const [index, model] of models.entries()) {
-    for (let attempt = 0; attempt < (index === 0 ? 2 : 1); attempt++) {
-      const remaining = deadline - Date.now();
-      if (remaining < 4000) break tryModels;
-      if (attempt > 0) await new Promise(resolve => setTimeout(resolve, 1500));
-      const outcome = await callGemini(model, prompt, key, Math.min(25000, remaining));
-      if (outcome.hint) { hint = outcome.hint; break tryModels; }
-      lastFailure = outcome;
-      if (outcome.kind === "key") throw Object.assign(new Error("Gemini API 키가 올바르지 않거나 권한이 없습니다. (교사: Render 환경변수 GEMINI_API_KEY 확인)"), { status: 502 });
-      if (outcome.kind !== "busy") break;
-    }
-  }
-  if (!hint) {
-    const failures = {
-      busy: ["지금 AI 사용자가 많아 응답이 늦어요. 1~2분 뒤 '다시 시도'를 눌러 주세요.", 503],
-      quota: ["AI 무료 사용 한도에 도달했습니다. 잠시 후 다시 시도해 주세요.", 429],
-      notfound: ["Gemini 모델을 찾을 수 없습니다. (교사: GEMINI_MODEL 확인)", 502],
-      empty: ["AI 힌트를 만들지 못했습니다. 다시 시도해 주세요.", 502]
-    };
-    const [message, status] = failures[lastFailure.kind] || ["AI 튜터에 연결하지 못했습니다. 잠시 후 다시 시도해 주세요.", 502];
-    throw Object.assign(new Error(message), { status });
-  }
+  let hint = localOllama ? await requestOllamaHint(prompt) : await requestGeminiHint(prompt);
   const containsCode = hint.includes("```") || /`[^`]+`/.test(hint) || /(^|\n)\s*(?:[A-Za-z_]\w*\s*(?:=|\+=|-=)|(?:print|return|if|for|while|def)\b)/m.test(hint);
   if (containsCode) hint = "오류가 난 부분에서 사용한 이름과 값의 종류를, 이번 문제에서 배운 개념과 비교해 보세요. 한 번에 한 부분씩 살펴보면 원인을 찾을 수 있어요.";
   if (hint.length < 30) hint = "이번 문제에서 배운 개념을 사용해 코드의 흐름을 다시 살펴보세요. 오류가 난 줄에서 정한 이름이나 값이 앞부분과 일치하는지 확인해 보시겠어요?";
@@ -387,7 +428,7 @@ async function handleApi(request, response, url) {
         sampleDataReady = problems.length === sampleIds.length && cases.length >= 18;
       } catch {}
     }
-    return send(response, 200, { ok: true, aiConfigured: Boolean(process.env.GEMINI_API_KEY), supabaseConfigured: Boolean(publishableKey && secretKey), databaseReady, sampleDataReady, missingTables, schemaErrors, judgeConfigured: Boolean(process.env.JUDGE0_API_KEY) });
+    return send(response, 200, { ok: true, aiConfigured, aiProvider, supabaseConfigured: Boolean(publishableKey && secretKey), databaseReady, sampleDataReady, missingTables, schemaErrors, judgeConfigured: Boolean(process.env.JUDGE0_API_KEY) });
   }
   if (request.method !== "POST") return false;
   if (url.pathname === "/api/hints") {
@@ -399,8 +440,9 @@ async function handleApi(request, response, url) {
   return false;
 }
 
-const server = http.createServer(async (request, response) => {
-  const url = new URL(request.url, `http://${request.headers.host || "localhost"}`);
+async function handleRequest(request, response, pathname) {
+  const url = new URL(request.url, "http://localhost");
+  if (pathname) url.pathname = pathname;
   try {
     const handled = await handleApi(request, response, url);
     if (handled !== false) return;
@@ -418,6 +460,11 @@ const server = http.createServer(async (request, response) => {
   } catch (error) {
     return send(response, error.status || 500, { error: error.message || "요청을 처리하지 못했습니다." });
   }
-});
+}
 
-server.listen(port, "0.0.0.0", () => console.log(`Codeon listening on ${port}`));
+module.exports = handleRequest;
+if (require.main === module) {
+  const host = process.env.HOST || (localOllama ? "127.0.0.1" : "0.0.0.0");
+  http.createServer((request, response) => handleRequest(request, response))
+    .listen(port, host, () => console.log(`Codeon listening on ${host}:${port}`));
+}
