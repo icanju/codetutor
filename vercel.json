@@ -1,0 +1,46 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "framework": null,
+  "buildCommand": "node -e \"require('node:fs').mkdirSync('public', { recursive: true })\"",
+  "outputDirectory": "public",
+  "functions": {
+    "api/index.js": {
+      "maxDuration": 120,
+      "includeFiles": "{index.html,styles.css,app.js,python-worker.js,ju-smile-white.svg,privacy-policy.html,curriculum.md}"
+    }
+  },
+  "rewrites": [
+    {
+      "source": "/",
+      "destination": "/api/index"
+    },
+    {
+      "source": "/:asset(styles\\.css|app\\.js|python-worker\\.js|ju-smile-white\\.svg|privacy-policy\\.html)",
+      "destination": "/api/index?__codeon_path=:asset"
+    },
+    {
+      "source": "/api/config",
+      "destination": "/api/index?__codeon_path=api/config"
+    },
+    {
+      "source": "/api/health",
+      "destination": "/api/index?__codeon_path=api/health"
+    },
+    {
+      "source": "/api/hints",
+      "destination": "/api/index?__codeon_path=api/hints"
+    },
+    {
+      "source": "/api/submissions",
+      "destination": "/api/index?__codeon_path=api/submissions"
+    },
+    {
+      "source": "/api/teacher/students",
+      "destination": "/api/index?__codeon_path=api/teacher/students"
+    },
+    {
+      "source": "/api/tutor/events",
+      "destination": "/api/index?__codeon_path=api/tutor/events"
+    }
+  ]
+}
